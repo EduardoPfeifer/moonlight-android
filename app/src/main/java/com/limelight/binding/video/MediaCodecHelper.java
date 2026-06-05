@@ -43,6 +43,7 @@ public class MediaCodecHelper {
     private static final List<String> kirinDecoderPrefixes;
     private static final List<String> exynosDecoderPrefixes;
     private static final List<String> amlogicDecoderPrefixes;
+    private static final List<String> mediatekDecoderPrefixes;
     private static final List<String> knownVendorLowLatencyOptions;
 
     public static final boolean SHOULD_BYPASS_SOFTWARE_BLOCK =
@@ -249,6 +250,13 @@ public class MediaCodecHelper {
 
         amlogicDecoderPrefixes.add("omx.amlogic");
         amlogicDecoderPrefixes.add("c2.amlogic"); // Unconfirmed
+    }
+
+    static {
+        mediatekDecoderPrefixes = new LinkedList<>();
+
+        mediatekDecoderPrefixes.add("omx.mtk");
+        mediatekDecoderPrefixes.add("c2.mtk");
     }
 
     private static boolean isPowerVR(String glRenderer) {
@@ -487,9 +495,39 @@ public class MediaCodecHelper {
         //
         // NB: Even on Android 10, this optimization still provides significant
         // performance gains on Pixel 2.
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
                 isDecoderInList(qualcommDecoderPrefixes, decoderName) &&
-                !isAdreno620;
+                !isAdreno620) {
+            return true;
+        }
+
+        // MediaTek video decoders (including those in Amazon Fire OS devices such as the
+        // Fire TV Stick 4K / 4K Plus) leave their decode clock under DVFS control when only
+        // the low-latency option is set. At low perceived load (e.g. 1080p/1440p60) this
+        // produces bimodal decode latency: most frames decode in ~10ms, but the clock fails
+        // to ramp for complex frames, causing 50-200ms spikes. Pinning KEY_OPERATING_RATE to
+        // the maximum forces the decoder to full clocks and removes that jitter.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                isDecoderInList(mediatekDecoderPrefixes, decoderName)) {
+            return true;
+        }
+
+        return false;
+    }
+
+    // Applies the decoder clock/scheduling hint that keeps decode latency low and stable.
+    // This is orthogonal to the low-latency options, so it is also applied on the
+    // FEATURE_LowLatency fast path. Returns true if a new option was added to the format.
+    private static boolean setDecoderClockHint(MediaFormat videoFormat, MediaCodecInfo decoderInfo) {
+        if (MediaCodecHelper.decoderSupportsMaxOperatingRate(decoderInfo.getName())) {
+            videoFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
+            return true;
+        }
+        else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            videoFormat.setInteger(MediaFormat.KEY_PRIORITY, 0);
+            return true;
+        }
+        return false;
     }
 
     public static boolean setDecoderLowLatencyOptions(MediaFormat videoFormat, MediaCodecInfo decoderInfo, int tryNumber) {
@@ -506,6 +544,10 @@ public class MediaCodecHelper {
             // If this decoder officially supports FEATURE_LowLatency, we will just use that alone
             // for try 0. Otherwise, we'll include it as best effort with other options.
             if (decoderSupportsAndroidRLowLatency(decoderInfo, videoFormat.getString(MediaFormat.KEY_MIME))) {
+                // KEY_LOW_LATENCY reduces pipeline depth but does NOT pin the decode clock.
+                // Apply the operating rate / priority hint here too so DVFS-prone decoders
+                // (e.g. MediaTek Fire TV) don't suffer latency spikes even on this fast path.
+                setDecoderClockHint(videoFormat, decoderInfo);
                 return true;
             }
         }
@@ -530,12 +572,7 @@ public class MediaCodecHelper {
         }
 
         if (tryNumber < 3) {
-            if (MediaCodecHelper.decoderSupportsMaxOperatingRate(decoderInfo.getName())) {
-                videoFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
-                setNewOption = true;
-            }
-            else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                videoFormat.setInteger(MediaFormat.KEY_PRIORITY, 0);
+            if (setDecoderClockHint(videoFormat, decoderInfo)) {
                 setNewOption = true;
             }
         }
